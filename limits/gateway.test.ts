@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const dir = mkdtempSync(`${tmpdir()}/limits-test-`);
-const base = 41_000 + Math.floor(Math.random() * 5000);
-const url = `http://127.0.0.1:${base + 1}/v1`;
+const free = () => { const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() }); const { port } = server; server.stop(true); return port; };
+const ledgerPort = free(), gatewayPort = free();
+const url = `http://127.0.0.1:${gatewayPort}/v1`;
 const running: Bun.Subprocess[] = [];
 let startLedger = () => {};
 let asked: any[] = [];
@@ -19,6 +20,8 @@ const provider = Bun.serve({
     // Told "streams anyway", it acts like the starter's provider, which always streams.
     if (!body.stream && body.user !== "streams anyway") return Response.json({ choices: [{ message: { content: "hi" } }], usage });
     return new Response(async function* () {
+      // Told "slow", it outlasts any waiting, so nobody gets a place because another reply just ended.
+      if (body.user === "slow") await Bun.sleep(1000);
       for (let i = 0; i < 5; i++) { await Bun.sleep(60); yield `data: ${JSON.stringify({ choices: [{ delta: { content: "hi " } }] })}\n\n`; }
       if (body.stream_options?.include_usage || !body.stream) yield `data: ${JSON.stringify({ choices: [], usage })}\n\n`;
       yield "data: [DONE]\n\n";
@@ -27,8 +30,8 @@ const provider = Bun.serve({
 });
 
 beforeAll(async () => {
-  await Bun.write(`${dir}/subs.json`, JSON.stringify(["a", "b", "c", "d"].map((id) => ({ id, devices: { one: `key-${id}` }, ...(id === "d" && { five: 14_000 }) }))));
-  const env = { ...process.env, LEDGER_KEY: "test", LEDGER_URL: `http://127.0.0.1:${base}`, LEDGER_PORT: String(base), GATEWAY_PORT: String(base + 1), SUBSCRIBERS: `${dir}/subs.json`, LEDGER_DB: `${dir}/ledger.db`, GATEWAY_DB: `${dir}/gateway.db`, PROVIDER_URL: `http://127.0.0.1:${provider.port}/v1`, FIVE_HOUR_LIMIT: "1000000", WEEK_LIMIT: "1000000", MAX_OPEN: "3", WAIT_MS: "100" };
+  await Bun.write(`${dir}/subs.json`, JSON.stringify(["a", "b", "c", "d", "e"].map((id) => ({ id, devices: { one: `key-${id}` }, ...(id === "d" && { five: 14_000 }), ...(id === "e" && { five: 28_000 }) }))));
+  const env = { ...process.env, LEDGER_KEY: "test", LEDGER_URL: `http://127.0.0.1:${ledgerPort}`, LEDGER_PORT: String(ledgerPort), GATEWAY_PORT: String(gatewayPort), SUBSCRIBERS: `${dir}/subs.json`, LEDGER_DB: `${dir}/ledger.db`, GATEWAY_DB: `${dir}/gateway.db`, PROVIDER_URL: `http://127.0.0.1:${provider.port}/v1`, FIVE_HOUR_LIMIT: "1000000", WEEK_LIMIT: "1000000", MAX_OPEN: "3", WAIT_MS: "100" };
   const spawn = (file: string) => Bun.spawn([process.execPath, `${import.meta.dir}/${file}`], { env, stdout: "ignore", stderr: "inherit" });
   startLedger = () => { running[0] = spawn("ledger.ts"); };
   startLedger(); await Bun.sleep(400);
@@ -71,7 +74,7 @@ test("a provider that streams without being asked is counted too", async () => {
 });
 
 test("one subscriber cannot run more than the allowed number at once", async () => {
-  const all = await Promise.all(Array.from({ length: 6 }, async () => { const r = await post("key-c", hello); await r.text(); return r.status; }));
+  const all = await Promise.all(Array.from({ length: 6 }, async () => { const r = await post("key-c", { ...hello, user: "slow" }); await r.text(); return r.status; }));
   expect(all.filter((status) => status === 200).length).toBe(3);
   expect(all.filter((status) => status === 429).length).toBe(3);
 });
@@ -97,8 +100,12 @@ test("the same cap on running requests holds while the ledger is dead", async ()
   await Bun.sleep(1500);
   running[0].kill("SIGKILL");
   await Bun.sleep(1200);
-  const all = await Promise.all(Array.from({ length: 6 }, async () => { const r = await post("key-a", { ...hello, max_tokens: 1 }); await r.text(); return r.status; }));
+  const all = await Promise.all(Array.from({ length: 6 }, async () => { const r = await post("key-a", { ...hello, max_tokens: 1, user: "slow" }); await r.text(); return r.status; }));
   expect(all.filter((status) => status === 200).length).toBe(3);
+  // A reply may not be longer than the allowance either: 5% of the limit, so under 10,000 tokens.
+  await (await post("key-a", { ...hello, max_tokens: 100_000 })).text();
+  expect(asked.at(-1).body.max_tokens).toBeGreaterThan(100);
+  expect(asked.at(-1).body.max_tokens).toBeLessThan(10_000);
   startLedger();
   await Bun.sleep(1800);
 }, 20_000);
@@ -112,4 +119,25 @@ test("a refusal names the limit, the time, and how long to wait", async () => {
   expect(error.code).toBe("usage_limit_reached");
   expect(error.message).toMatch(/^5 hour limit reached\. You can continue .+ at \d\d:\d\d\.$/);
   expect(Number(no.headers.get("retry-after"))).toBeGreaterThan(17_900);
+});
+
+test("near the limit, a huge message is refused and a reply is cut to what is left", async () => {
+  // Room for two replies. The first one uses half.
+  const sized = (length: number) => ({ ...hello, messages: [{ role: "user", content: "x".repeat(length) }] });
+  await (await post("key-e", sized(2000))).text();
+  await settle();
+  asked = [];
+  const no = await post("key-e", sized(8000));
+  const { error } = (await no.json()) as any;
+  expect(no.status).toBe(429);
+  expect(error.message).toMatch(/^This message is bigger than your whole 5 hour limit\. Send a shorter one\.$/);
+  const alsoNo = await post("key-e", sized(4000));
+  expect(((await alsoNo.json()) as any).error.message).toMatch(/^This message needs more than what is left of your 5 hour limit\. Send a shorter one, or continue .+ at \d\d:\d\d\.$/);
+  expect(asked.length).toBe(0);
+  // Asking for a longer reply under another name does not help.
+  await (await post("key-e", { ...sized(2000), max_tokens: 5, max_completion_tokens: 8192 })).text();
+  for (const field of ["max_tokens", "max_completion_tokens"]) {
+    expect(asked[0].body[field]).toBeGreaterThanOrEqual(50);
+    expect(asked[0].body[field]).toBeLessThanOrEqual(100);
+  }
 });

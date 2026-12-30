@@ -38,7 +38,14 @@ export function expectedCost(model: string, bytes: number, maxTokens: number, sh
   return cost(model, { input, cached: 0, output });
 }
 
+/// The longest reply that fits in this much room, once the message itself is paid for.
+export function longestReply(model: string, room: number, message: number): number {
+  return Math.floor((room - message) / (models[model] ?? models["fake-model"]).output);
+}
+
 export const DEFAULT_MAX_TOKENS = 8192;
+/// Near the limit we shorten a reply to what is left. Below this many tokens it is of no use, so we refuse instead.
+export const SHORTEST_REPLY = 50;
 /// Requests one subscriber may have running at once, over all machines.
 export const MAX_OPEN = whole("MAX_OPEN", 100);
 /// The share of the 5 hour limit each gateway keeps for a time without the ledger.

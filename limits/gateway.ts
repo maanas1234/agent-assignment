@@ -2,10 +2,11 @@
 // reads the provider's own count and reports it. It writes each step to its own disk first.
 import { Database } from "bun:sqlite";
 import {
-  DEFAULT_MAX_TOKENS, LEDGER_URL, MAX_OPEN, PROVIDER_URL, TENTHS, WAIT_MS, expectedCost, models, windows,
+  DEFAULT_MAX_TOKENS, LEDGER_URL, MAX_OPEN, PROVIDER_URL, TENTHS, WAIT_MS, expectedCost, longestReply, models, windows,
   type Kind, type Usage,
 } from "./config";
 import type { Answer, GatewayEvent, Grant, Outcome, SyncAsk, View } from "./ledger";
+import { together } from "./together";
 
 const name = process.env.GATEWAY ?? "gateway-1";
 const secret = process.env.LEDGER_KEY ?? "";
@@ -24,6 +25,7 @@ db.exec(`
   INSERT OR IGNORE INTO syncs VALUES (1, 0);
 `);
 
+const saved = together(db);
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const hash = (key: string) => new Bun.CryptoHasher("sha256").update(key).digest("hex");
 
@@ -42,16 +44,16 @@ let ledgerUp = false;
 
 const addEvent = (event: GatewayEvent) => db.query("INSERT INTO events (event) VALUES (?)").run(JSON.stringify(event));
 
-const finish = (id: string, outcome: Outcome) => {
-  db.transaction(() => {
+const finish = async (id: string, outcome: Outcome) => {
+  await saved(() => {
     // While we can still ask for the real count, the full hold stays. Settling on a low guess would give away room that was used.
     if ("lost" in outcome && lookupUrl) db.query("INSERT INTO doubts (id, outcome) VALUES (?, ?)").run(id, JSON.stringify(outcome));
     else addEvent({ type: "close", id, outcome });
     db.query("DELETE FROM running WHERE id = ?").run(id);
-  })();
+  });
   // What the request did not need is freed by the ledger, never here. If both did it, it would be spent twice.
   live.delete(id);
-  void sync();
+  void sync("news");
 };
 
 // ---------- talking to the ledger ----------
@@ -66,24 +68,25 @@ async function ledger<T>(path: string, body: unknown, ms: number): Promise<T> {
 }
 
 let syncing: Promise<void> | null = null;
-let again = false;
-function sync(): Promise<void> {
-  if (syncing) { again = true; return syncing; }
-  syncing = syncOnce().finally(() => {
+let again: "news" | "all" | null = null;
+/// "news" only says how requests ended. "all" also settles every allowance, which is more work for the ledger.
+function sync(what: "news" | "all"): Promise<void> {
+  if (syncing) { again = again === "all" ? "all" : what; return syncing; }
+  syncing = syncOnce(what === "all").finally(() => {
     syncing = null;
-    if (again && ledgerUp) { again = false; void sync(); }
+    if (again && ledgerUp) { const next = again; again = null; void sync(next); }
   });
   return syncing;
 }
 
-async function syncOnce() {
+async function syncOnce(all: boolean) {
   const now = Date.now();
   for (const [sub, at] of active) if (now - at > 10 * 60_000) { active.delete(sub); allowances.delete(sub); }
   const { seq } = db.query("UPDATE syncs SET seq = seq + 1 RETURNING seq").get() as { seq: number };
   const rows = db.query("SELECT seq, event FROM events ORDER BY seq").all() as { seq: number; event: string }[];
   const ask: SyncAsk = {
     gateway: name, seq, events: rows.map((row) => JSON.parse(row.event)),
-    allowances: [...allowances].map(([sub, a]) => ({ sub, units: a.units, five: a.five })), active: [...active.keys()],
+    ...(all && { allowances: [...allowances].map(([sub, a]) => ({ sub, units: a.units, five: a.five })) }), active: all ? [...active.keys()] : [],
   };
   const sentAt = performance.now();
   try {
@@ -91,7 +94,7 @@ async function syncOnce() {
     if (answer.stale) return;
     if (rows.length) db.query("DELETE FROM events WHERE seq <= ?").run(rows.at(-1)!.seq);
     const granted = new Set(answer.grants.map((grant) => grant.sub));
-    for (const sub of allowances.keys()) if (!granted.has(sub)) allowances.delete(sub);
+    if (all) for (const sub of allowances.keys()) if (!granted.has(sub)) allowances.delete(sub);
     for (const grant of answer.grants) {
       const old = allowances.get(grant.sub);
       const mine = old?.five === grant.five ? old.units : 0;
@@ -114,8 +117,8 @@ async function syncOnce() {
 type Refusal = Exclude<Answer, { ok: true }> | { ok: false; why: "unconfirmed" };
 type Ticket = { id: string; key: string; model: string; bytes: number; maxTokens: number };
 
-async function admit(ticket: Ticket, left: AbortSignal): Promise<{ ok: true } | Refusal> {
-  db.query("INSERT INTO running (id) VALUES (?)").run(ticket.id);
+async function admit(ticket: Ticket, left: AbortSignal): Promise<{ ok: true; maxTokens: number } | Refusal> {
+  await saved(() => db.query("INSERT INTO running (id) VALUES (?)").run(ticket.id));
   const started = Date.now();
   let unsure = false;
   let refusal: Refusal = { ok: false, why: "unconfirmed" };
@@ -131,7 +134,7 @@ async function admit(ticket: Ticket, left: AbortSignal): Promise<{ ok: true } | 
         }
         refusal = answer;
         if (answer.why !== "busy") break;
-        void sync();
+        void sync("all");
       } catch {
         ledgerUp = false;
         unsure = true;
@@ -139,28 +142,33 @@ async function admit(ticket: Ticket, left: AbortSignal): Promise<{ ok: true } | 
       }
     } else {
       refusal = { ok: false, why: "unconfirmed" };
-      if (admitFromAllowance(ticket)) return { ok: true };
+      const maxTokens = admitFromAllowance(ticket);
+      if (maxTokens) return { ok: true, maxTokens };
     }
     if (Date.now() - started > (ledgerUp ? WAIT_MS : Math.min(WAIT_MS, 3000))) break;
     await sleep(100 + Math.random() * 200);
   }
   // The ledger may have said yes in an answer we never got. Then the hold must be given back.
-  if (unsure) finish(ticket.id, { free: true });
-  else db.query("DELETE FROM running WHERE id = ?").run(ticket.id);
+  if (unsure) await finish(ticket.id, { free: true });
+  else await saved(() => db.query("DELETE FROM running WHERE id = ?").run(ticket.id));
   return refusal;
 }
 
 /// Without the ledger, a request may spend only what the ledger set aside for this gateway.
-function admitFromAllowance(ticket: Ticket): boolean {
+/// Returns how long the reply may be, or 0 for no.
+function admitFromAllowance(ticket: Ticket): number {
   const who = people.get(ticket.key);
   const mine = who && allowances.get(who.sub);
-  if (!who || !mine || performance.now() >= mine.until) return false;
+  if (!who || !mine || performance.now() >= mine.until) return 0;
   const hold = expectedCost(ticket.model, ticket.bytes, ticket.maxTokens, mine.shapes[ticket.model]);
-  if (hold > mine.units || [...live.values()].filter((sub) => sub === who.sub).length >= MAX_OPEN) return false;
+  if (hold > mine.units || [...live.values()].filter((sub) => sub === who.sub).length >= MAX_OPEN) return 0;
+  const message = expectedCost(ticket.model, ticket.bytes, 0, mine.shapes[ticket.model]);
+  const maxTokens = Math.min(ticket.maxTokens, longestReply(ticket.model, mine.units, message));
+  if (maxTokens < 1) return 0;
   addEvent({ type: "open", id: ticket.id, sub: who.sub, device: who.device, model: ticket.model, bytes: ticket.bytes, hold, five: mine.five, week: mine.week, at: Date.now() });
   mine.units -= hold;
   live.set(ticket.id, who.sub);
-  return true;
+  return maxTokens;
 }
 
 // ---------- what the subscriber reads ----------
@@ -184,6 +192,12 @@ function refuse(refusal: Refusal): Response {
     case "limit": {
       const seconds = Math.max(1, Math.ceil((refusal.continueAt - refusal.view.at) / 1000));
       return say(429, "usage_limit_reached", `${names(refusal.kinds)} reached. You can continue ${clock(refusal.continueAt)}.`, seconds, { continue_at: new Date(refusal.continueAt).toISOString() });
+    }
+    case "big": {
+      const which = names(refusal.kinds);
+      if (refusal.continueAt === null) return say(429, "usage_limit_reached", `This message is bigger than your whole ${which}. Send a shorter one.`);
+      const seconds = Math.max(1, Math.ceil((refusal.continueAt - refusal.view.at) / 1000));
+      return say(429, "usage_limit_reached", `This message needs more than what is left of your ${which}. Send a shorter one, or continue ${clock(refusal.continueAt)}.`, seconds, { continue_at: new Date(refusal.continueAt).toISOString() });
     }
     // Some room is left, but a gateway we cannot reach may have used it. This is not "limit reached".
     case "locked": return say(503, "limit_unconfirmed", `We cannot confirm the last part of your ${names(refusal.kinds)}. This is on our side. If it lasts, you can continue ${clock(refusal.continueAt)}.`, 5);
@@ -238,9 +252,12 @@ async function chat(request: Request, key: string): Promise<Response> {
   const verdict = await admit(ticket, request.signal);
   if (!verdict.ok) return refuse(verdict);
 
+  // The provider may read either name, so every one the client sent gets our length.
+  const lengths = ["max_tokens", "max_completion_tokens"].filter((field) => body[field] != null);
+  for (const field of lengths.length ? lengths : ["max_tokens"]) body[field] = verdict.maxTokens;
   // Never let a client switch off the count.
   if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
-  db.query("UPDATE running SET sent = 1 WHERE id = ?").run(id);
+  await saved(() => db.query("UPDATE running SET sent = 1 WHERE id = ?").run(id));
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), STALL_MS);
   let upstream: Response;
@@ -253,13 +270,13 @@ async function chat(request: Request, key: string): Promise<Response> {
   } catch (error) {
     // If we never got through, nothing ran. If the line dropped later, the provider may have worked, so we ask it.
     const neverSent = (error as { code?: string }).code === "ConnectionRefused" || (error as { code?: string }).code === "ECONNREFUSED";
-    finish(id, neverSent ? { free: true } : { lost: { seenChars: 0, noAnswer: true } });
+    await finish(id, neverSent ? { free: true } : { lost: { seenChars: 0, noAnswer: true } });
     return Response.json({ error: { message: "The model provider did not answer.", type: "provider_unavailable" } }, { status: 502 });
   } finally {
     clearTimeout(timer);
   }
   if (!upstream.ok || !upstream.body) {
-    finish(id, { free: true });
+    await finish(id, { free: true });
     return new Response(upstream.body, { status: upstream.status, headers: pick(upstream.headers) });
   }
 
@@ -314,7 +331,7 @@ async function relay(id: string, stream: ReadableStream<Uint8Array>, isStream: b
     line(isStream ? rest.replace(/^data:/, "").trim() : rest);
     whole = true;
   } catch { /* the provider stopped midway */ }
-  finish(id, usage ? { usage } : { lost: { seenChars } });
+  await finish(id, usage ? { usage } : { lost: { seenChars } });
   return whole;
 }
 
@@ -348,12 +365,12 @@ async function handle(request: Request): Promise<Response> {
 
 // Requests that were running when this gateway last died.
 for (const row of db.query("SELECT * FROM running").all() as { id: string; sent: number; seen_chars: number }[]) {
-  finish(row.id, row.sent ? { lost: { seenChars: row.seen_chars } } : { free: true });
+  await finish(row.id, row.sent ? { lost: { seenChars: row.seen_chars } } : { free: true });
 }
 
-await sync();
+await sync("all");
 const every = async (ms: number, work: () => Promise<void>) => { while (true) { await sleep(ms); await work(); } };
-void every(1000, sync);
+void every(1000, () => sync("all"));
 if (lookupUrl) void every(1000, settleDoubts);
 const options = { hostname: "127.0.0.1", idleTimeout: 255, maxRequestBodySize: 32 * 1024 * 1024, fetch: handle };
 const own = Number(process.env.GATEWAY_PORT ?? 4151);

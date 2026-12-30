@@ -222,6 +222,8 @@ test("a gateway that never comes back is charged an estimate after the window, a
   expect(ledger.view("a").week.used).toBe(REPLY + 900 * 10);
   done("r");
   expect(ledger.view("a").week.used).toBe(2 * REPLY);
+  // The estimate is still on record, so the difference can be explained.
+  expect(ledger.db.query("SELECT units, guess, lost FROM requests WHERE id = 'r'").get()).toEqual({ units: REPLY, guess: 900 * 10, lost: 0 });
   check();
 });
 
@@ -272,4 +274,46 @@ test("a clock that jumps back changes nothing", () => {
 
 test("an unknown key gets nothing", () => {
   expect(why(ask("r", "stolen"))).toBe("key");
+});
+
+test("one huge message at the very end is refused, and a normal one still fits", () => {
+  for (let i = 0; i < 4; i++) run(`r${i}`);
+  const big = (id: string, bytes: number) => ledger.reserve({ id, key: key("a1"), gateway: "g1", model: "fake-model", bytes, maxTokens: 8192 });
+  const no = big("huge", 9000 * 3) as Extract<Answer, { why: "big" }>;
+  expect([no.why, no.kinds, no.continueAt]).toEqual(["big", ["five"], now + windows.five.ms]);
+  // Bigger than the whole limit: no time would make it fit, so none is promised.
+  const never = big("never", 9000 * 10) as Extract<Answer, { why: "big" }>;
+  expect([never.why, never.continueAt]).toEqual(["big", null]);
+  expect(ledger.view("a").five.running).toBe(0);
+  expect(run("normal")).toBe("ok");
+  expect(ledger.view("a").five.used).toBe(5 * REPLY);
+  check();
+});
+
+test("the last reply may only be as long as what is left, and a repeated ask hears the same length", () => {
+  for (let i = 0; i < 3; i++) run(`r${i}`);
+  ask("longer"); done("longer", { input: 900, cached: 0, output: 120 });
+  // 13,000 tenths are left. The message takes 9,000, so 80 tokens of reply fit.
+  expect(ask("last")).toMatchObject({ ok: true, maxTokens: 80 });
+  expect(ask("last")).toMatchObject({ ok: true, maxTokens: 80 });
+  done("last", { input: 900, cached: 0, output: 80 });
+  expect(ledger.view("a").five.used).toBe(5 * REPLY);
+});
+
+test("the first message of a week is not refused on a guess, but its reply is still cut", () => {
+  expect(ledger.reserve({ id: "first", key: key("a1"), gateway: "g1", model: "fake-model", bytes: 1_000_000, maxTokens: 8192 })).toMatchObject({ ok: true, maxTokens: 50 });
+});
+
+test("someone who always asks for the longest reply never passes the limit", () => {
+  run("known");
+  let answer: Answer, i = 0;
+  do {
+    // Sizes jump around, and every reply runs to the last token it is allowed.
+    const bytes = 1000 + ((i * 7919) % 30_000);
+    answer = ledger.reserve({ id: `c${i}`, key: key("a1"), gateway: "g1", model: "fake-model", bytes, maxTokens: i % 3 ? 100 : 8192 });
+    if (answer.ok) done(`c${i}`, { input: Math.round(bytes / 10), cached: 0, output: answer.maxTokens });
+    expect(ledger.view("a").five.used).toBeLessThanOrEqual(5 * REPLY);
+    check();
+  } while (++i < 50);
+  expect(ledger.view("a").five.used).toBeGreaterThan(4 * REPLY);
 });

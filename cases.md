@@ -29,6 +29,9 @@ Each row names the test that covers it. "Crash test" means `bun limits/prove.ts`
 | L5 | A reply starts before the reset and ends after | It belongs to the old window | `a request belongs to the window it started in` |
 | L6 | A clock jumps backwards | Nothing changes | `a clock that jumps back` |
 | L7 | An allowance is still out when its window ends | It comes back before a new one is given | `an allowance does not leave a hold behind`, `an allowance is counted in the new week` |
+| L8 | One huge message is sent when little is left | Refused at once, with the time it can go | `one huge message at the very end` |
+| L9 | A long reply starts when little is left | Cut to what is left | `the last reply may only be as long`, `never passes the limit` |
+| L10 | A message is bigger than the whole limit | Refused, and no time is promised | `near the limit, a huge message is refused` |
 
 ## Failures
 
@@ -40,6 +43,8 @@ Each row names the test that covers it. "Crash test" means `bun limits/prove.ts`
 | F4 | A gateway dies with replies running | Another gateway takes over. The lost ones are estimated | `a gateway that never comes back`, crash test |
 | F5 | A gateway dies and never returns | Only its small allowance stays locked | `a dead gateway locks only its own allowance` |
 | F6 | The ledger file is deleted while gateway files remain | Not handled. Gateways report an error and stop letting requests in once their allowance is gone | Known gap |
+| F7 | Many requests share one save to disk, and one of them fails | Only that one is undone | `work that fails is undone alone` |
+| F8 | The save itself fails, or we crash before it ends | Nobody in it was told yes, so nothing is lost | `when the save itself fails`, crash test |
 
 ## Abuse
 
@@ -50,3 +55,4 @@ Each row names the test that covers it. "Crash test" means `bun limits/prove.ts`
 | A3 | Small replies first, then many huge ones together | Can go over by more than one request. Recorded, and bounded by the weekly limit | Known gap, see the README |
 | A4 | Another subscriber's use leaks into yours | Never | `two devices share one limit`, crash test compares each subscriber |
 | A5 | A bad request, or a model that is not in the plan | Refused before it reaches the provider | `bad requests never reach the provider` |
+| A6 | The client asks for a longer reply under a second name | Both names get our length | `near the limit, a huge message is refused` |

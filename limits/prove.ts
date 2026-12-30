@@ -42,7 +42,7 @@ const provider = createServer(async (request, response) => {
   if (fate < 0.03) { seen.refused++; ended.add(id); return json(503, { error: { message: "overloaded" } }); }
   const input = Math.round((bytes / 4) * (0.9 + random() * 0.2));
   const usage = { sub: String(asked.user), input, cached: random() < 0.5 ? Math.floor(input * random()) : 0, output: 0 };
-  const length = between(5, 60), breakAt = fate < 0.035 ? between(1, length) : Infinity, countless = fate >= 0.035 && fate < 0.04;
+  const length = Math.min(between(5, 60), asked.max_tokens), breakAt = fate < 0.035 ? between(1, length) : Infinity, countless = fate >= 0.035 && fate < 0.04;
   truth.set(id, usage);
   // Some replies come in one piece. The starter's provider streams even then, so half of those do too.
   const streams = asked.stream || random() < 0.5;
@@ -65,7 +65,7 @@ await new Promise<void>((ready) => provider.listen(0, "127.0.0.1", ready));
 const providerPort = (provider.address() as { port: number }).port;
 
 // ---------- the real system ----------
-const base = 20_000 + between(0, 20_000);
+const base = 20_000 + between(0, 10_000);
 // Half the subscribers have plenty of room. The other half run out, so we can test the stop.
 const subscribers = Array.from({ length: 20 }, (_, i) => ({
   id: `sub-${i}`, devices: { one: `key-${i}-one`, two: `key-${i}-two` }, five: i < 10 ? 1e12 : 60_000 * TENTHS, week: i < 10 ? 1e12 : 90_000 * TENTHS,
@@ -184,14 +184,14 @@ const drift = one(`SELECT count(*) AS n FROM windows w WHERE used != (SELECT coa
 const misplaced = one("SELECT count(*) AS n FROM requests r JOIN windows w ON w.id = r.five OR w.id = r.week WHERE w.sub != r.sub OR r.opened < w.starts - 5000 OR r.opened >= w.ends + 5000");
 const report = compare(truth, rows);
 
-// Someone may go over only by what their requests cost beyond their hold, and in this test, where sizes are
-// steady, never by more than one request. Anything more is a broken promise.
+// Someone may go over only by what their requests cost beyond their hold, or beyond the estimate that took its
+// place, and in this test, where sizes are steady, never by more than one request. Anything more is a broken promise.
 const biggest = Math.max(...[...truth.values()].map((usage) => cost("fake-model", usage)));
 const wins = db.query("SELECT * FROM windows").all() as { id: number; sub: string; kind: "five" | "week"; used: number }[];
 let most = 0, broken = 0;
 for (const win of wins) {
   const past = win.used - subscribers.find((s) => s.id === win.sub)![win.kind];
-  const unexpected = one(`SELECT coalesce(sum(max(0, units - hold)), 0) AS n FROM requests WHERE ${win.kind} = ${win.id}`);
+  const unexpected = one(`SELECT coalesce(sum(max(0, units - coalesce(guess, hold))), 0) AS n FROM requests WHERE ${win.kind} = ${win.id}`);
   most = Math.max(most, past);
   if (past > unexpected || past > biggest) broken++;
 }
