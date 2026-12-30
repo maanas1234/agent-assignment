@@ -3,9 +3,13 @@ set -eu
 umask 077
 cd "$(dirname "$0")"
 case ${1:-} in
-  laptop|desktop) export AX_HOME="$PWD/.demo/$1"; shift ;;
+  laptop|desktop) export AX_HOME="$PWD/.demo/$1" SUBSCRIBER_KEY="demo-$1-key"; shift ;;
   *) echo "Usage: ./agent laptop|desktop [arguments]" >&2; exit 1 ;;
 esac
+if [ "${1:-}" = usage ]; then
+  shift
+  exec bun limits/usage.ts "$@"
+fi
 mkdir -p "$AX_HOME"
 if [ ! -f "$AX_HOME/settings.json" ]; then
   cp dev/settings.json "$AX_HOME/"

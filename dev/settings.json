@@ -4,9 +4,10 @@
   "providers": {
     "demo": {
       "protocol": "openai-chat-completions",
-      "base_url": "http://127.0.0.1:4142/v1",
+      "base_url": "http://127.0.0.1:4150/v1",
       "auth": {
-        "type": "none"
+        "type": "bearer",
+        "env": "SUBSCRIBER_KEY"
       },
       "model_metadata": {
         "fake-model": {

@@ -1,0 +1,6 @@
+[
+  {
+    "id": "subscriber-1",
+    "devices": { "laptop": "demo-laptop-key", "desktop": "demo-desktop-key" }
+  }
+]
