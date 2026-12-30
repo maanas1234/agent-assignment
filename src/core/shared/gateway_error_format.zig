@@ -411,16 +411,33 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
 }
 
-/// Whether an HTTP error is AI Gateway's 429 for a used-up Token Pass 5-hour
-/// limit, read from the message its body shows. Such a refusal lasts until
-/// the window's reset, as a daily limit does until its own.
+/// The code our own gateway in `limits/` sends when a subscriber's 5 hour or
+/// weekly limit is used up. Its Retry-After names the reset.
+const usage_limit_code = "usage_limit_reached";
+
+/// Whether an HTTP error is a 429 for a used-up usage window: our gateway's,
+/// read from its code, or AI Gateway's Token Pass 5-hour limit, read from the
+/// message its body shows. Such a refusal lasts until the window's reset, as
+/// a daily limit does until its own.
 pub fn namesTokenPassWindowLimit(alloc: Allocator, status: std.http.Status, detail: []const u8) bool {
     if (status != .too_many_requests) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
     defer mem_utils.deinitParsed(parsed);
     const error_object = errorObjectOf(parsed.value) orelse return false;
-    const message = errorCodeAndMessage(error_object).message orelse return false;
-    return token_pass.namesWindowLimit(message);
+    const reported = errorCodeAndMessage(error_object);
+    if (reported.code) |code| if (std.mem.eql(u8, code, usage_limit_code)) return true;
+    return token_pass.namesWindowLimit(reported.message orelse return false);
+}
+
+test "namesTokenPassWindowLimit reads our gateway's code for a used-up limit" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(namesTokenPassWindowLimit(alloc, .too_many_requests,
+        \\{"error":{"code":"usage_limit_reached","message":"Weekly limit reached. You can continue Monday at 11:40."}}
+    ));
+    // Waiting for other sessions is short, so the client keeps retrying it.
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests,
+        \\{"error":{"code":"sessions_busy","message":"Your other sessions are using what is left."}}
+    ));
 }
 
 test "namesTokenPassWindowLimit reads only AI Gateway's 429 for a used-up 5-hour limit" {

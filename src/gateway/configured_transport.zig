@@ -5,6 +5,7 @@
 //! and the request for the server's model list. Each protocol's adapter
 //! builds the body and reads the reply.
 const std = @import("std");
+const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const token_file = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
@@ -357,7 +358,7 @@ fn post(
             else => return err,
         };
         detail = try headers.mask(alloc, detail, token);
-        return .{ .failed = .{ .kind = client_mod.httpFailureKind(alloc, .fromHttpStatus(response.head.status), detail), .http_status = response.head.status, .detail = detail, .retry_after_seconds = retry_after, .ownership = .owned } };
+        return .{ .failed = .{ .kind = client_mod.httpFailureKind(alloc, .fromHttpStatus(response.head.status), detail), .http_status = response.head.status, .daily_limit = gateway_error_format.namesTokenPassWindowLimit(alloc, response.head.status, detail), .detail = detail, .retry_after_seconds = retry_after, .ownership = .owned } };
     }
     // A reply's own failure detail masks these before it is cut.
     const secret_list = try alloc.alloc([]const u8, headers.owned + 1);
